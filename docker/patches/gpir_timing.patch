@@ -1,0 +1,101 @@
+--- a/gp_planner/gp_planner.cc	2026-12-08 03:07:00.245162314 +0100
++++ b/gp_planner/gp_planner.cc	2026-12-08 03:47:55.865073830 +0100
+@@ -8,6 +8,10 @@
+ #include "gp_planner/gp_planner.h"
+ 
+ #include <glog/logging.h>
++#include <cstdio>
++#include <cstdlib>
++#include <exception>
++#include <typeinfo>
+ #include <jsk_recognition_msgs/BoundingBox.h>
+ #include <visualization_msgs/MarkerArray.h>
+ 
+@@ -46,8 +50,20 @@
+   for (const auto& reference_line : reference_lines) {
+     trajectory_index_ = count;
+     common::Trajectory trajectroy;
+-    if (!PlanWithGPIR(ego_state, reference_line, obstacles, virtual_obstacles,
+-                      navigation_map_->trajectory(), &trajectroy)) {
++    // [osrr] upstream issue #6: gtsam::IndeterminantLinearSystemException aborts the node; treat it
++    // as a failed plan for this reference line instead
++    bool plan_ok = false;
++    try {
++      plan_ok = PlanWithGPIR(ego_state, reference_line, obstacles,
++                             virtual_obstacles, navigation_map_->trajectory(),
++                             &trajectroy);
++    } catch (const std::exception& e) {
++      fprintf(stdout, "[GPIR_EXCEPTION] cand=%d %s\n", count,
++              typeid(e).name());
++      fflush(stdout);
++      plan_ok = false;
++    }
++    if (!plan_ok) {
+       LOG(ERROR) << "[Plan]: planning for "
+                  << ToString(reference_line.behavior()) << " failed";
+     } else {
+@@ -115,7 +131,11 @@
+     const std::vector<Eigen::Vector2d>& virtual_obstacles,
+     const common::Trajectory& last_trajectory, common::Trajectory* trajectory) {
+   common::Timer timer;
++  common::Timer total_timer;  // [osrr] total per-candidate planning time
+   time_consuption_ = TimeConsumption();
++  // [osrr] GPIR_NONINCREMENTAL=1 selects the non-incremental (batch LM) refinement baseline
++  static const bool kNonIncremental = std::getenv("GPIR_NONINCREMENTAL") &&
++                                      std::atoi(std::getenv("GPIR_NONINCREMENTAL")) != 0;
+ 
+   const double length = reference_line.length();
+ 
+@@ -176,8 +196,13 @@
+   vector_Eigen3d invalid_lat_frenet_s;
+   while (trajectory_index_ < 1 &&
+          !st_graph.IsTrajectoryFeasible(gp_path, &invalid_lat_frenet_s)) {
+-    gp_path_planner.UpdateGPPath(reference_line, invalid_lat_frenet_s,
+-                                 &gp_path);
++    if (kNonIncremental) {
++      gp_path_planner.UpdateGPPathNonIncremental(reference_line,
++                                                 invalid_lat_frenet_s, &gp_path);
++    } else {
++      gp_path_planner.UpdateGPPath(reference_line, invalid_lat_frenet_s,
++                                   &gp_path);
++    }
+     // gp_path_planner.UpdateGPPathNonIncremental(reference_line,
+     //                                            invalid_lat_frenet_s,
+     //                                            &gp_path);
+@@ -191,6 +216,15 @@
+     time_consuption_.refinement = timer.EndThenReset();
+   }
+   st_graph.GenerateTrajectory(reference_line, gp_path, trajectory);
++  // [osrr] machine-readable timing line (ms)
++  fprintf(stdout,
++          "[GPIR_TIMING] cand=%d mode=%s sdf=%.3f path=%.3f st=%.3f "
++          "refine=%.3f iters=%d total=%.3f\n",
++          trajectory_index_, kNonIncremental ? "nonincremental" : "incremental",
++          time_consuption_.sdf, time_consuption_.init_path,
++          time_consuption_.init_st, time_consuption_.refinement, iter_count,
++          total_timer.End());
++  fflush(stdout);
+ 
+   VisualizeCriticalObstacle(cirtical_agents);
+   return true;
+--- a/planning_core/planning_core.cc	2026-12-08 03:07:15.977233236 +0100
++++ b/planning_core/planning_core.cc	2026-12-08 03:07:15.987233281 +0100
+@@ -7,6 +7,7 @@
+ 
+ #include "planning_core/planning_core.h"
+ 
++#include <cstdio>
+ #include <thread>
+ 
+ #include "common/utils/timer.h"
+@@ -108,6 +109,10 @@
+   TIC;
+   planner_->PlanOnce(&navigation_map_);
+   TOC("PlaneOnce");
++  // [osrr] per-cycle timing line (ms), all candidate reference lines
++  fprintf(stdout, "[GPIR_CYCLE] candidates=%zu plan_once=%.3f\n",
++          navigation_map_.reference_lines().size(), timer.End());
++  fflush(stdout);
+   simulator_->SetTrajectory(navigation_map_.trajectory());
+ }
+ 
